@@ -184,15 +184,16 @@ def _macro_item_to_event(
     surprise = _compute_surprise(actual, forecast) if phase == "released" else None
 
     compact = release_date.replace("-", "")
-    event_id = (
-        f"evt_{compact}_US_{category}_upcoming"
-        if phase == "upcoming"
-        else f"evt_{compact}_US_{category}"
-    )
+    if phase == "upcoming":
+        event_id = f"evt_{compact}_US_{category}_upcoming"
+    elif phase == "pending_actual":
+        event_id = f"evt_{compact}_US_{category}_pending"
+    else:
+        event_id = f"evt_{compact}_US_{category}"
     title = str(item.get("title") or f"美国 {category} 宏观事件")
     effective_detected_at = (
         _ensure_detected_after_occurred(detected_at, release_time_bj)
-        if phase == "released"
+        if phase in ("released", "pending_actual")
         else detected_at
     )
 
@@ -214,9 +215,10 @@ def _macro_item_to_event(
             + "，".join(comp_parts)
             + "，可能引发长端利率重定价与科技股估值波动。"
         )
-    elif phase == "released":
+    elif phase == "pending_actual":
         summary = (
-            f"宏观数据发布窗口已到达：{title}（发布时间 {release_time_bj}，暂未获取到官方实际公布值），"
+            f"宏观数据发布窗口已到达：{title}（发布时间 {release_time_bj}，"
+            "暂未获取到官方实际公布值，待数据源更新后补推），"
             "请关注官方发布渠道并核查组合利率与科技股敞口。"
         )
     else:
@@ -229,12 +231,19 @@ def _macro_item_to_event(
     if surprise is not None and abs(surprise) > 0:
         triggers.append("macro_surprise")
 
+    if phase == "released":
+        event_title = title
+    elif phase == "pending_actual":
+        event_title = f"宏观数据待公布：{title}"
+    else:
+        event_title = f"宏观窗口提醒：{title}"
+
     return Event(
         event_id=event_id,
         event_type="macro_event",
         symbol=None,
         related_symbols=[str(s).upper() for s in (item.get("related_symbols") or [])],
-        title=title if phase == "released" else f"宏观窗口提醒：{title}",
+        title=event_title,
         summary=summary,
         occurred_at=release_time_bj,
         detected_at=effective_detected_at,
@@ -299,8 +308,11 @@ async def detect_macro_events(
                 val = await fred_fetcher(series_id)
                 if val is not None and is_sane_fred_value(series_id, val):
                     enriched["actual"] = val
+            phase = (
+                "released" if enriched.get("actual") is not None else "pending_actual"
+            )
             events.append(
-                _macro_item_to_event(enriched, phase="released", detected_at=det_ts)
+                _macro_item_to_event(enriched, phase=phase, detected_at=det_ts)
             )
         elif include_upcoming and ref_day < rdate <= future_end:
             events.append(

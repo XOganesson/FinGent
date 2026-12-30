@@ -356,6 +356,8 @@ async def test_detect_macro_events_rejects_insane_custom_fetcher_and_accepts_san
         fred_fetcher=broken_fred,
     )
     assert len(cpi_bad) == 1
+    assert cpi_bad[0].event_id == "evt_20270113_US_CPI_pending"
+    assert cpi_bad[0].raw_data["phase"] == "pending_actual"
     assert cpi_bad[0].raw_data["actual"] is None
     assert "315.6" not in cpi_bad[0].summary
 
@@ -366,6 +368,8 @@ async def test_detect_macro_events_rejects_insane_custom_fetcher_and_accepts_san
         fred_fetcher=broken_fred,
     )
     assert len(nfp_bad) == 1
+    assert nfp_bad[0].event_id == "evt_20270108_US_NFP_pending"
+    assert nfp_bad[0].raw_data["phase"] == "pending_actual"
     assert nfp_bad[0].raw_data["actual"] is None
     assert "159000" not in nfp_bad[0].summary
 
@@ -384,6 +388,8 @@ async def test_detect_macro_events_rejects_insane_custom_fetcher_and_accepts_san
         fred_fetcher=sane_fred,
     )
     assert len(cpi_ok) == 1
+    assert cpi_ok[0].event_id == "evt_20270113_US_CPI"
+    assert cpi_ok[0].raw_data["phase"] == "released"
     assert cpi_ok[0].raw_data["actual"] == 3.1
     assert "3.1%" in cpi_ok[0].summary
 
@@ -394,5 +400,105 @@ async def test_detect_macro_events_rejects_insane_custom_fetcher_and_accepts_san
         fred_fetcher=sane_fred,
     )
     assert len(nfp_ok) == 1
+    assert nfp_ok[0].event_id == "evt_20270108_US_NFP"
+    assert nfp_ok[0].raw_data["phase"] == "released"
     assert nfp_ok[0].raw_data["actual"] == 227.0
     assert "227.0千人" in nfp_ok[0].summary
+
+
+# ─────────────── Bug 1b：先抓到“暂无数据”，后续拿到实际值仍必须推送 ───────────────
+@pytest.mark.asyncio
+async def test_pending_actual_does_not_block_real_release_end_to_end(
+    tmp_path: Path,
+) -> None:
+    """端到端验证 run_sentinel_cycle 四阶段生命周期：
+    1) 公布前 upcoming → 推提醒
+    2) 公布窗口首轮 FRED 暂无数据 (pending_actual) → 推待公布提醒，不占正式 ID
+    3) 稍后 FRED 吐出真实值 (released) → 作为全新事件与预警再次入库并推送
+    4) 再次重复巡检同一真实值 → 幂等去重，不再重复推送
+    """
+    from Sentinel.runner import deterministic_alert_id, run_sentinel_cycle
+
+    store = SentinelStore(tmp_path / "macro_e2e.db")
+
+    async def no_bars(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+        return []
+
+    async def fred_empty(_series_id: str) -> float | None:
+        return None
+
+    async def fred_actual(series_id: str) -> float | None:
+        return 3.1 if series_id == "CPIAUCSL" else None
+
+    # 1. T-1 (2027-01-12)：upcoming
+    r1 = await run_sentinel_cycle(
+        store=store,
+        target_day=date(2027, 1, 12),
+        enable_macro=True,
+        enable_8k=False,
+        enable_news=False,
+        fetch=no_bars,
+        fred_fetcher=fred_empty,
+        dry_run_push=True,
+    )
+    assert r1.new_events == 1
+    assert r1.new_alerts == 1
+    assert r1.pushed_count == 1
+    ev_up = store.get_event("evt_20270113_US_CPI_upcoming")
+    assert (
+        ev_up is not None
+        and deterministic_alert_id(ev_up) == "alt_20270113_CPI_upcoming"
+    )
+
+    # 2. T 日首轮 (2027-01-13 20:30)：FRED 尚未出数 → pending_actual
+    r2 = await run_sentinel_cycle(
+        store=store,
+        target_day=date(2027, 1, 13),
+        enable_macro=True,
+        enable_8k=False,
+        enable_news=False,
+        fetch=no_bars,
+        fred_fetcher=fred_empty,
+        dry_run_push=True,
+    )
+    assert r2.new_events == 1
+    assert r2.new_alerts == 1
+    assert r2.pushed_count == 1
+    ev_pend = store.get_event("evt_20270113_US_CPI_pending")
+    assert ev_pend is not None and ev_pend.raw_data["phase"] == "pending_actual"
+    assert deterministic_alert_id(ev_pend) == "alt_20270113_CPI_pending"
+
+    # 3. T 日次轮 (2027-01-13 20:45)：FRED 拿到实际值 3.1 → 正式 released 必须再次入库并推送！
+    r3 = await run_sentinel_cycle(
+        store=store,
+        target_day=date(2027, 1, 13),
+        enable_macro=True,
+        enable_8k=False,
+        enable_news=False,
+        fetch=no_bars,
+        fred_fetcher=fred_actual,
+        dry_run_push=True,
+    )
+    assert r3.new_events == 1
+    assert r3.new_alerts == 1
+    assert r3.pushed_count == 1
+    ev_rel = store.get_event("evt_20270113_US_CPI")
+    assert ev_rel is not None and ev_rel.raw_data["phase"] == "released"
+    assert ev_rel.raw_data["actual"] == 3.1
+    assert deterministic_alert_id(ev_rel) == "alt_20270113_CPI_001"
+    assert len(store.list_alerts()) == 3
+
+    # 4. 重复运行同一真实值 → 幂等去重，不再重复推送
+    r4 = await run_sentinel_cycle(
+        store=store,
+        target_day=date(2027, 1, 13),
+        enable_macro=True,
+        enable_8k=False,
+        enable_news=False,
+        fetch=no_bars,
+        fred_fetcher=fred_actual,
+        dry_run_push=True,
+    )
+    assert r4.new_events == 0
+    assert r4.new_alerts == 0
+    assert r4.pushed_count == 0

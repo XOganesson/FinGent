@@ -158,11 +158,18 @@ def deterministic_alert_id(event: Event) -> str:
         "-", ""
     )
     sym = event.symbol or str(event.raw_data.get("category") or "MACRO").upper()
-    suffix = (
-        event.event_id[-6:]
-        if event.event_type in ("filing_event", "news_event")
-        else "001"
-    )
+    if event.event_type in ("filing_event", "news_event"):
+        suffix = event.event_id[-6:]
+    elif event.event_type == "macro_event":
+        phase = str(event.raw_data.get("phase") or "released")
+        if phase == "upcoming":
+            suffix = "upcoming"
+        elif phase == "pending_actual":
+            suffix = "pending"
+        else:
+            suffix = "001"
+    else:
+        suffix = "001"
     return f"alt_{day}_{sym}_{suffix}"
 
 
