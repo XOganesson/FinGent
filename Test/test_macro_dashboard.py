@@ -1,4 +1,4 @@
-"""宏观监测仪表盘后端单测（HKMA 解析、FRED 变换、离线兜底、日历倒计时、组合映射与 3 个 HTTP 路由）。"""
+"""宏观监测仪表盘后端单测（HKMA 解析、FRED 严格日历变换与 CSV 解析、诚实不可用降级、真实 FOMC 时间轴派生、倒计时、持仓映射与 3 个 HTTP 路由）。"""
 
 from __future__ import annotations
 
@@ -83,40 +83,95 @@ def test_parse_hkma_hibor_empty_or_malformed_returns_empty_buckets():
     }
 
 
-# ───────────────────────── 2. FRED 单位变换测试 ─────────────────────────
-def test_fred_series_transform_chg_and_missing_dots():
+def test_parse_hkma_hibor_supports_fixing_endpoint_end_of_day_schema():
+    payload = {
+        "result": {
+            "records": [
+                {
+                    "end_of_day": "2026-11-30",
+                    "ir_overnight": 4.20214,
+                    "ir_1m": 3.27441,
+                    "ir_3m": 3.5,
+                },
+                {
+                    "end_of_day": "2026-11-27",
+                    "ir_overnight": 3.82179,
+                    "ir_1m": 3.13214,
+                    "ir_3m": 3.46196,
+                },
+            ]
+        }
+    }
+    parsed = md.parse_hkma_hibor(payload)
+    assert [p["date"] for p in parsed["hk_hibor_3m"]] == ["2026-11-27", "2026-11-30"]
+    assert parsed["hk_hibor_3m"][-1]["value"] == 3.5
+    assert parsed["hk_hibor_1m"][-1]["value"] == 3.2744
+
+
+# ───────────────────────── 2. FRED 单位变换与公开 CSV 解析测试 ─────────────────────────
+def test_fred_series_transform_chg_skips_missing_month_gaps_and_preserves_negative_nfp():
+    # 2025-12 缺失时，2026-01 不得拿 2025-11 做伪单月差值；2025-10 真实负值 -140 必须准确保留
     payload = {
         "observations": [
-            {"date": "2026-02-01", "value": "159250"},
-            {"date": "2026-01-01", "value": "159100"},
+            {"date": "2025-09-01", "value": "158548"},
+            {"date": "2025-10-01", "value": "158408"},
+            {"date": "2025-11-01", "value": "158449"},
             {"date": "2025-12-01", "value": "."},
-            {"date": "2025-11-01", "value": "158950"},
+            {"date": "2026-01-01", "value": "158592"},
+            {"date": "2026-02-01", "value": "158436"},
         ]
     }
     changed = md.parse_fred_observations(payload, apply_units="chg")
     assert changed == [
-        {"date": "2026-01-01", "value": 150.0},
-        {"date": "2026-02-01", "value": 150.0},
+        {"date": "2025-10-01", "value": -140.0},
+        {"date": "2025-11-01", "value": 41.0},
+        {"date": "2026-02-01", "value": -156.0},
     ]
 
 
-def test_fred_series_transform_pc1_yoy_percent():
-    raw_points = [
-        {"date": "2024-12-01", "value": 300.0},
-        {"date": "2025-01-01", "value": 310.0},
-        {"date": "2025-12-01", "value": 309.0},
-        {"date": "2026-01-01", "value": 317.75},
-    ]
-    yoy = md.transform_fred_series(raw_points, units="pc1")
-    assert yoy == [
-        {"date": "2025-12-01", "value": 3.0},
-        {"date": "2026-01-01", "value": 2.5},
-    ]
+def test_fred_csv_pc1_skips_missing_shutdown_month_without_shifting_yoy():
+    # 真实停摆空窗场景：2025-10 CPI 缺失时，2026-10 不得错位取 2025-09 当分母
+    csv_text = "\n".join(
+        [
+            "observation_date,CPIAUCSL",
+            "2025-09-01,324.245",
+            "2025-10-01,",
+            "2025-11-01,325.063",
+            "2026-09-01,336.298",
+            "2026-10-01,337.476",
+            "2026-11-01,337.196",
+        ]
+    )
+    yoy = md.parse_fred_csv(csv_text, apply_units="pc1")
+    dates = [p["date"] for p in yoy]
+    assert dates == ["2026-09-01", "2026-11-01"]
+    assert "2026-10-01" not in dates
+    assert yoy[0]["value"] == pytest.approx(3.72)
+    assert yoy[1]["value"] == pytest.approx(3.73)
 
 
-# ───────────────────────── 3. 全源失败兜底与部分实时降级测试 ─────────────────────────
+def test_derive_fomc_timeline_from_real_dfedtaru_series():
+    series = [
+        {"date": "2022-03-16", "value": 0.25},
+        {"date": "2022-03-17", "value": 0.50},
+        {"date": "2022-05-04", "value": 0.50},
+        {"date": "2022-05-05", "value": 1.00},
+        {"date": "2024-09-18", "value": 5.50},
+        {"date": "2024-09-19", "value": 5.00},
+    ]
+    timeline = md.derive_fomc_timeline(series, since="2022-01-01")
+    assert len(timeline) == 4
+    assert timeline[0]["date"] == "2022-03-17"
+    assert timeline[0]["action"] == "hike" and timeline[0]["bps"] == 25
+    assert timeline[1]["action"] == "hike" and timeline[1]["bps"] == 50
+    assert timeline[-1]["date"] == "2024-09-19"
+    assert timeline[-1]["action"] == "cut" and timeline[-1]["bps"] == -50
+    assert timeline[-1]["rate_after"] == 5.0
+
+
+# ───────────────────────── 3. 全源失败诚实降级（绝不伪造数据） ─────────────────────────
 @pytest.mark.asyncio
-async def test_overview_graceful_fallback_when_all_live_fetchers_fail(monkeypatch):
+async def test_overview_returns_honest_unavailable_without_fake_numbers(monkeypatch):
     async def fail_fred(*args, **kwargs):
         raise RuntimeError("FRED offline")
 
@@ -151,36 +206,44 @@ async def test_overview_graceful_fallback_when_all_live_fetchers_fail(monkeypatc
         "cn_lpr_1y",
         "cn_lpr_5y",
     }
-    assert expected_ids.issubset(ids)
+    assert expected_ids == ids
     assert overview["live_count"] == 0
     assert overview["total_count"] == len(indicators)
+    # 离线时绝不伪造利差与 FOMC 利率时间轴
+    assert overview["yield_spread_10y_3m"] is None
+    assert overview["rate_timeline"] == []
 
     for ind in indicators:
+        assert ind["available"] is False
         assert ind["live"] is False
-        assert ind["region"] in {"US", "HK", "CN"}
-        assert isinstance(ind["value"], float)
-        assert len(ind["history"]) >= 6
-        dates = [p["date"] for p in ind["history"]]
-        assert dates == sorted(dates)
+        assert ind["status"] == "unavailable"
+        assert ind["value"] is None
+        assert ind["previous"] is None
+        assert ind["change"] is None
+        assert ind["as_of"] is None
+        assert ind["history"] == []
         assert ind["impact_summary"]
-        assert isinstance(ind["affected_holdings"], list)
         assert len(ind["affected_holdings"]) >= 1
-
-    spread = overview["yield_spread_10y_3m"]
-    assert spread["spread"] == round(spread["us_10y"] - spread["us_3m"], 3)
-    assert isinstance(spread["inverted"], bool)
-    assert len(overview["rate_timeline"]) >= 10
 
 
 @pytest.mark.asyncio
-async def test_overview_marks_live_when_hkma_succeeds_and_uses_ttl_cache(monkeypatch):
+async def test_overview_marks_live_when_sources_succeed_and_uses_ttl_cache(monkeypatch):
     calls = {"hkma": 0}
 
-    async def empty_list(*args, **kwargs):
+    async def live_fred(series_id: str, **_kwargs):
+        if series_id == "DFEDTARU":
+            return [
+                {"date": "2024-09-18", "value": 5.50},
+                {"date": "2024-09-19", "value": 5.00},
+            ]
         return []
 
-    async def empty_dict(*args, **kwargs):
-        return {}
+    async def live_yahoo(symbol: str, **_kwargs):
+        if symbol == "^TNX":
+            return [{"date": "2026-12-29", "value": 4.20}]
+        if symbol == "^IRX":
+            return [{"date": "2026-12-29", "value": 4.35}]
+        return []
 
     async def live_hkma(*args, **kwargs):
         calls["hkma"] += 1
@@ -193,8 +256,11 @@ async def test_overview_marks_live_when_hkma_succeeds_and_uses_ttl_cache(monkeyp
             ],
         }
 
-    monkeypatch.setattr(md, "fetch_fred_series", empty_list)
-    monkeypatch.setattr(md, "fetch_yahoo_yield_series", empty_list)
+    async def empty_dict(*args, **kwargs):
+        return {}
+
+    monkeypatch.setattr(md, "fetch_fred_series", live_fred)
+    monkeypatch.setattr(md, "fetch_yahoo_yield_series", live_yahoo)
     monkeypatch.setattr(md, "fetch_hkma_hibor", live_hkma)
     monkeypatch.setattr(md, "fetch_cn_macro_akshare", empty_dict)
 
@@ -202,11 +268,21 @@ async def test_overview_marks_live_when_hkma_succeeds_and_uses_ttl_cache(monkeyp
     second = await md.get_macro_overview(force_refresh=False)
     assert calls["hkma"] == 1
     assert first is second
-    assert first["live_count"] == 2
+    assert first["live_count"] == 5
+
     by_id = {i["id"]: i for i in first["indicators"]}
+    assert by_id["hk_hibor_1m"]["available"] is True
     assert by_id["hk_hibor_1m"]["live"] is True
     assert by_id["hk_hibor_1m"]["value"] == 3.47
-    assert by_id["us_cpi"]["live"] is False
+    assert by_id["us_cpi"]["available"] is False
+    assert by_id["us_cpi"]["value"] is None
+
+    spread = first["yield_spread_10y_3m"]
+    assert spread is not None
+    assert spread["spread"] == -0.15
+    assert spread["inverted"] is True
+    assert len(first["rate_timeline"]) == 1
+    assert first["rate_timeline"][0]["bps"] == -50
 
     await md.get_macro_overview(force_refresh=True)
     assert calls["hkma"] == 2
@@ -214,7 +290,6 @@ async def test_overview_marks_live_when_hkma_succeeds_and_uses_ttl_cache(monkeyp
 
 # ───────────────────────── 4. 固定参考时间倒计时测试 ─────────────────────────
 def test_macro_calendar_countdown_with_fixed_reference_date():
-    # config/macro_calendar.yaml 中 US_NFP_20270108 发布时间为 2027-01-08T21:30:00+08:00
     fixed_now = datetime(2027, 1, 6, 15, 30, 0, tzinfo=SHANGHAI)
     cal = md.build_macro_calendar(now=fixed_now)
 
@@ -251,7 +326,6 @@ def test_match_indicator_holdings_reads_config_portfolios_yaml():
     assert nvda["sensitivity"] == "高"
     assert nvda["note"]
 
-    # 敏感度按 高 -> 中 -> 低 排序
     rank = {"高": 0, "中": 1, "低": 2}
     ranks = [rank[h["sensitivity"]] for h in us_cpi_holdings]
     assert ranks == sorted(ranks)
@@ -274,35 +348,31 @@ def test_macro_router_endpoints(monkeypatch):
     app.include_router(macro_router)
     client = TestClient(app)
 
-    # 1) GET /api/v1/macro/overview
     r_overview = client.get("/api/v1/macro/overview")
     assert r_overview.status_code == 200
     body = r_overview.json()
     assert body["success"] is True
     assert len(body["indicators"]) == 11
-    assert "yield_spread_10y_3m" in body
-    assert "upcoming_releases" in body
-    assert "rate_timeline" in body
+    assert body["yield_spread_10y_3m"] is None
+    assert body["rate_timeline"] == []
 
-    # refresh=true 参数
     r_refresh = client.get("/api/v1/macro/overview", params={"refresh": "true"})
     assert r_refresh.status_code == 200
     assert r_refresh.json()["success"] is True
 
-    # 2) GET /api/v1/macro/series/{indicator_id}
     r_series = client.get("/api/v1/macro/series/hk_hibor_1m")
     assert r_series.status_code == 200
     series_body = r_series.json()
     assert series_body["success"] is True
     assert series_body["indicator"]["id"] == "hk_hibor_1m"
-    assert len(series_body["indicator"]["history"]) >= 6
+    assert series_body["indicator"]["available"] is False
+    assert series_body["indicator"]["value"] is None
+    assert series_body["indicator"]["history"] == []
     assert len(series_body["indicator"]["affected_holdings"]) >= 1
 
-    # 未知指标返回 404
     r_missing = client.get("/api/v1/macro/series/unknown_metric")
     assert r_missing.status_code == 404
 
-    # 3) GET /api/v1/macro/calendar
     r_cal = client.get("/api/v1/macro/calendar")
     assert r_cal.status_code == 200
     cal_body = r_cal.json()

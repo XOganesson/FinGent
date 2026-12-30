@@ -56,6 +56,9 @@ def test_every_route_is_closed_to_other_machines_unless_listed(monkeypatch):
         "/api/v1/eval/runs/run_id/trace",
         "/api/v1/eval/runs/run_id/log",
         "/api/v1/eval/runs/run_id/report-md",
+        "/api/v1/macro/overview",
+        "/api/v1/macro/calendar",
+        "/api/v1/macro/series/indicator_id",
     }
     assert {m for m, _ in opened} == {"get"}
 

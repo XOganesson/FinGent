@@ -1,16 +1,22 @@
-"""宏观监测仪表盘数据提供层（US / HK / CN 多源实时拉取 + 官方基准兜底 + 持仓传导映射）。
+"""宏观监测仪表盘数据提供层（US / HK / CN 多源真实数据拉取 + 诚实降级 + 持仓传导映射）。
 
-数据源策略（单源失败自动降级，离线/超时永不报错）：
-- 美联储 FRED API（配置 FRED_API_KEY 时实时拉取 DFEDTARU / PAYEMS / UNRATE / CPIAUCSL）
-- Yahoo Finance 直连（无需 Key，通过 Data/providers/yahoo_us.py::fetch_daily_bars 拉取 ^TNX / ^IRX）
-- 香港金融管理局 HKMA Open API（免费免 Key，实时拉取 1M / 3M HIBOR）
-- AKShare 进程隔离层（可选拉取中国 CPI 与 1Y / 5Y LPR，超时自动降级至官方基准数据）
-- 宏观日历（config/macro_calendar.yaml）与机构组合持仓影响映射（config/portfolios.yaml）
+数据源策略（严格真实数据，绝不伪造兜底数值）：
+- 美联储 FRED 官方数据：
+  - 已配置 FRED_API_KEY 时优先调用 FRED JSON API；
+  - 未配置 Key 或 API 失败时自动通过官方免 Key CSV（fredgraph.csv）拉取
+    DFEDTARU / CPIAUCSL / PAYEMS / UNRATE，并由真实 DFEDTARU 序列派生 FOMC 利率周期轴；
+- Yahoo Finance 直连（免 Key，通过 Data/providers/yahoo_us.py::fetch_daily_bars 拉取 ^TNX / ^IRX）；
+- 香港金融管理局 HKMA Open API（免费免 Key，实时拉取 1M / 3M HIBOR）；
+- AKShare 进程隔离层（可选拉取中国 CPI 与 1Y / 5Y LPR）；
+- 单源离线或失败时诚实返回 ``available=False / value=None / status="unavailable"``，
+  绝不使用写死的虚构数字冒充官方统计机构数据。
 """
 
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import math
 import os
 import time
@@ -31,152 +37,21 @@ Region = Literal["US", "HK", "CN"]
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 CACHE_TTL_SECONDS = 300.0
-MIN_HISTORY_POINTS = 6
+HISTORY_TAIL_POINTS = 30
 
 FRED_OBSERVATIONS_URL = "https://api.stlouisfed.org/fred/series/observations"
+FRED_PUBLIC_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
 HKMA_HIBOR_URL = (
     "https://api.hkma.gov.hk/public/market-data-and-statistics/"
     "daily-monetary-statistics/daily-figures-interbank-liquidity?pagesize=60"
 )
+HKMA_HIBOR_FIXING_URL = (
+    "https://api.hkma.gov.hk/public/market-data-and-statistics/"
+    "monthly-statistical-bulletin/er-ir/hk-interbank-ir-daily"
+    "?segment=hibor.fixing&pagesize=60"
+)
 
-# ───────────────────────── FOMC 加息/降息周期时间轴 ─────────────────────────
-FOMC_RATE_TIMELINE: list[dict[str, Any]] = [
-    {
-        "date": "2022-03-16",
-        "action": "hike",
-        "bps": 25,
-        "rate_after": 0.50,
-        "summary": "疫情后首次加息 25bp，正式开启本轮货币紧缩周期",
-    },
-    {
-        "date": "2022-05-04",
-        "action": "hike",
-        "bps": 50,
-        "rate_after": 1.00,
-        "summary": "2000 年以来首次单次加息 50bp，同步公布缩表路线图",
-    },
-    {
-        "date": "2022-06-15",
-        "action": "hike",
-        "bps": 75,
-        "rate_after": 1.75,
-        "summary": "应对 8.6% 通胀峰值，1994 年以来首次单次加息 75bp",
-    },
-    {
-        "date": "2022-07-27",
-        "action": "hike",
-        "bps": 75,
-        "rate_after": 2.50,
-        "summary": "连续第二次加息 75bp，利率升至中性区间附近",
-    },
-    {
-        "date": "2022-09-21",
-        "action": "hike",
-        "bps": 75,
-        "rate_after": 3.25,
-        "summary": "连续第三次加息 75bp，点阵图显著上调终端利率预期",
-    },
-    {
-        "date": "2022-11-02",
-        "action": "hike",
-        "bps": 75,
-        "rate_after": 4.00,
-        "summary": "连续第四次加息 75bp，联邦基金利率上限突破 4.00%",
-    },
-    {
-        "date": "2022-12-14",
-        "action": "hike",
-        "bps": 50,
-        "rate_after": 4.50,
-        "summary": "通胀连续回落后放缓单次加息幅度至 50bp",
-    },
-    {
-        "date": "2023-02-01",
-        "action": "hike",
-        "bps": 25,
-        "rate_after": 4.75,
-        "summary": "回归常规 25bp 步幅，强调利率需在限制性区间维持更久",
-    },
-    {
-        "date": "2023-05-03",
-        "action": "hike",
-        "bps": 25,
-        "rate_after": 5.25,
-        "summary": "累计加息 500bp，暗示逐步评估累计紧缩效应",
-    },
-    {
-        "date": "2023-07-26",
-        "action": "hike",
-        "bps": 25,
-        "rate_after": 5.50,
-        "summary": "触及本轮周期峰值 5.25%–5.50%，创 22 年新高",
-    },
-    {
-        "date": "2024-05-01",
-        "action": "hold",
-        "bps": 0,
-        "rate_after": 5.50,
-        "summary": "一季度通胀黏性超预期，维持高位利率并放缓国债缩表节奏",
-    },
-    {
-        "date": "2024-09-18",
-        "action": "cut",
-        "bps": -50,
-        "rate_after": 5.00,
-        "summary": "大幅降息 50bp，正式开启本轮降息周期以呵护就业市场",
-    },
-    {
-        "date": "2024-11-07",
-        "action": "cut",
-        "bps": -25,
-        "rate_after": 4.75,
-        "summary": "下调 25bp，步入温和渐进式政策利率正常化路径",
-    },
-    {
-        "date": "2024-12-18",
-        "action": "cut",
-        "bps": -25,
-        "rate_after": 4.50,
-        "summary": "年内第三次降息，同时上调通胀预测并放缓 2025 年降息斜率",
-    },
-    {
-        "date": "2025-03-19",
-        "action": "hold",
-        "bps": 0,
-        "rate_after": 4.50,
-        "summary": "贸易政策与通胀不确定性升温，维持 4.25%–4.50% 观望",
-    },
-    {
-        "date": "2025-09-17",
-        "action": "cut",
-        "bps": -25,
-        "rate_after": 4.25,
-        "summary": "就业降温信号显现，重启 25bp 预防式降息",
-    },
-    {
-        "date": "2025-10-29",
-        "action": "cut",
-        "bps": -25,
-        "rate_after": 4.00,
-        "summary": "连续降息 25bp，缓解短端实际利率对经济活动的约束",
-    },
-    {
-        "date": "2025-12-10",
-        "action": "cut",
-        "bps": -25,
-        "rate_after": 3.75,
-        "summary": "年末再度降息 25bp 至 3.50%–3.75%，向中性利率区间靠拢",
-    },
-    {
-        "date": "2026-01-28",
-        "action": "hold",
-        "bps": 0,
-        "rate_after": 3.75,
-        "summary": "维持 3.50%–3.75% 利率区间不变，等待通胀与就业数据进一步验证",
-    },
-]
-
-# ───────────────────────── 指标元信息与官方基准兜底 ─────────────────────────
+# ───────────────────────── 指标元信息（不含任何写死数值） ─────────────────────────
 _INDICATOR_SPECS: list[dict[str, Any]] = [
     {
         "id": "us_rate",
@@ -192,20 +67,6 @@ _INDICATOR_SPECS: list[dict[str, Any]] = [
             "全球无风险利率定价锚。政策利率抬升推高权益贴现率并压制高估值科技与半导体成长倍数；"
             "降息周期则改善流动性与估值弹性。"
         ),
-        "fallback_history": [
-            {"date": "2023-07-26", "value": 5.50},
-            {"date": "2024-05-01", "value": 5.50},
-            {"date": "2024-07-31", "value": 5.50},
-            {"date": "2024-09-18", "value": 5.00},
-            {"date": "2024-11-07", "value": 4.75},
-            {"date": "2024-12-18", "value": 4.50},
-            {"date": "2025-03-19", "value": 4.50},
-            {"date": "2025-06-18", "value": 4.50},
-            {"date": "2025-09-17", "value": 4.25},
-            {"date": "2025-10-29", "value": 4.00},
-            {"date": "2025-12-10", "value": 3.75},
-            {"date": "2026-01-28", "value": 3.75},
-        ],
     },
     {
         "id": "us_cpi",
@@ -221,20 +82,6 @@ _INDICATOR_SPECS: list[dict[str, Any]] = [
             "直接牵动美联储利率路径与长端美债收益率。CPI 超预期上行往往引发"
             "「CPI 之夜」式高久期科技股杀估值与波动率飙升。"
         ),
-        "fallback_history": [
-            {"date": "2025-03-01", "value": 2.4},
-            {"date": "2025-04-01", "value": 2.3},
-            {"date": "2025-05-01", "value": 2.4},
-            {"date": "2025-06-01", "value": 2.7},
-            {"date": "2025-07-01", "value": 2.7},
-            {"date": "2025-08-01", "value": 2.9},
-            {"date": "2025-09-01", "value": 3.0},
-            {"date": "2025-10-01", "value": 2.8},
-            {"date": "2025-11-01", "value": 2.7},
-            {"date": "2025-12-01", "value": 2.7},
-            {"date": "2026-01-01", "value": 2.6},
-            {"date": "2026-02-01", "value": 2.5},
-        ],
     },
     {
         "id": "us_nfp",
@@ -250,20 +97,6 @@ _INDICATOR_SPECS: list[dict[str, Any]] = [
             "衡量美国劳动力市场景气的核心高频指标。新增就业过热推迟降息预期；"
             "骤降则加剧衰退担忧并波及企业 IT 与消费电子资本开支。"
         ),
-        "fallback_history": [
-            {"date": "2025-03-01", "value": 185.0},
-            {"date": "2025-04-01", "value": 158.0},
-            {"date": "2025-05-01", "value": 144.0},
-            {"date": "2025-06-01", "value": 147.0},
-            {"date": "2025-07-01", "value": 114.0},
-            {"date": "2025-08-01", "value": 122.0},
-            {"date": "2025-09-01", "value": 135.0},
-            {"date": "2025-10-01", "value": 118.0},
-            {"date": "2025-11-01", "value": 142.0},
-            {"date": "2025-12-01", "value": 156.0},
-            {"date": "2026-01-01", "value": 148.0},
-            {"date": "2026-02-01", "value": 151.0},
-        ],
     },
     {
         "id": "us_unemployment",
@@ -279,20 +112,6 @@ _INDICATOR_SPECS: list[dict[str, Any]] = [
             "监测美国经济软着陆与萨姆规则风险的关键指标。温和抬升为宽松留出空间，"
             "快速攀升则触发周期敏感与高贝塔科技板块避险抛售。"
         ),
-        "fallback_history": [
-            {"date": "2025-03-01", "value": 4.2},
-            {"date": "2025-04-01", "value": 4.2},
-            {"date": "2025-05-01", "value": 4.2},
-            {"date": "2025-06-01", "value": 4.1},
-            {"date": "2025-07-01", "value": 4.2},
-            {"date": "2025-08-01", "value": 4.3},
-            {"date": "2025-09-01", "value": 4.3},
-            {"date": "2025-10-01", "value": 4.4},
-            {"date": "2025-11-01", "value": 4.3},
-            {"date": "2025-12-01", "value": 4.2},
-            {"date": "2026-01-01", "value": 4.2},
-            {"date": "2026-02-01", "value": 4.1},
-        ],
     },
     {
         "id": "us_10y",
@@ -307,20 +126,6 @@ _INDICATOR_SPECS: list[dict[str, Any]] = [
             "权益资产 DCF 估值的核心分母。10Y 收益率急升对 AI 算力、云软件与半导体设备"
             "等长久期成长股估值冲击最为显著。"
         ),
-        "fallback_history": [
-            {"date": "2025-10-15", "value": 4.04},
-            {"date": "2025-10-31", "value": 4.11},
-            {"date": "2025-11-14", "value": 4.15},
-            {"date": "2025-11-28", "value": 4.08},
-            {"date": "2025-12-12", "value": 4.18},
-            {"date": "2025-12-26", "value": 4.22},
-            {"date": "2026-01-09", "value": 4.27},
-            {"date": "2026-01-23", "value": 4.24},
-            {"date": "2026-02-06", "value": 4.19},
-            {"date": "2026-02-20", "value": 4.25},
-            {"date": "2026-03-06", "value": 4.21},
-            {"date": "2026-03-20", "value": 4.23},
-        ],
     },
     {
         "id": "us_3m",
@@ -332,23 +137,8 @@ _INDICATOR_SPECS: list[dict[str, Any]] = [
         "source_url": "https://finance.yahoo.com/quote/%5EIRX",
         "yahoo_symbol": "^IRX",
         "impact_summary": (
-            "紧贴联邦基金利率预期的短端基准。与 10 年期国债收益率的利差（10Y−3M）"
-            "是判断收益率曲线倒挂与衰退周期的核心前瞻信号。"
+            "紧贴美联储短期政策利率预期，与 10Y 收益率构成的 10Y−3M 利差是经典的经济衰退先行指标。"
         ),
-        "fallback_history": [
-            {"date": "2025-10-15", "value": 3.92},
-            {"date": "2025-10-31", "value": 3.84},
-            {"date": "2025-11-14", "value": 3.82},
-            {"date": "2025-11-28", "value": 3.79},
-            {"date": "2025-12-12", "value": 3.68},
-            {"date": "2025-12-26", "value": 3.66},
-            {"date": "2026-01-09", "value": 3.65},
-            {"date": "2026-01-23", "value": 3.64},
-            {"date": "2026-02-06", "value": 3.63},
-            {"date": "2026-02-20", "value": 3.65},
-            {"date": "2026-03-06", "value": 3.62},
-            {"date": "2026-03-20", "value": 3.64},
-        ],
     },
     {
         "id": "hk_hibor_1m",
@@ -357,26 +147,12 @@ _INDICATOR_SPECS: list[dict[str, Any]] = [
         "category": "流动性",
         "unit": "%",
         "source_name": "香港金融管理局 (HKMA Open API)",
-        "source_url": "https://apidocs.hkma.gov.hk/documentation/market-data-and-statistics/daily-monetary-statistics/daily-figures-interbank-liquidity/",
+        "source_url": "https://apidocs.hkma.gov.hk/",
         "hkma_key": "hk_hibor_1m",
         "impact_summary": (
-            "港元拆息与按揭利率定价核心，在联系汇率制下紧密跟随美元流动性。"
-            "1M HIBOR 走高收紧香港银行间资金面，压制港股及亚太科技外资风险偏好。"
+            "港元拆息与按揭利率定价核心，在联系汇率制下紧密跟随美元流动性，"
+            "反映香港与亚太离岸融资松紧度。"
         ),
-        "fallback_history": [
-            {"date": "2025-10-15", "value": 3.82},
-            {"date": "2025-10-31", "value": 3.78},
-            {"date": "2025-11-14", "value": 3.74},
-            {"date": "2025-11-28", "value": 3.79},
-            {"date": "2025-12-12", "value": 3.71},
-            {"date": "2025-12-29", "value": 3.85},
-            {"date": "2026-01-09", "value": 3.62},
-            {"date": "2026-01-23", "value": 3.55},
-            {"date": "2026-02-06", "value": 3.48},
-            {"date": "2026-02-20", "value": 3.51},
-            {"date": "2026-03-06", "value": 3.46},
-            {"date": "2026-03-20", "value": 3.44},
-        ],
     },
     {
         "id": "hk_hibor_3m",
@@ -385,26 +161,12 @@ _INDICATOR_SPECS: list[dict[str, Any]] = [
         "category": "流动性",
         "unit": "%",
         "source_name": "香港金融管理局 (HKMA Open API)",
-        "source_url": "https://apidocs.hkma.gov.hk/documentation/market-data-and-statistics/daily-monetary-statistics/daily-figures-interbank-liquidity/",
+        "source_url": "https://apidocs.hkma.gov.hk/",
         "hkma_key": "hk_hibor_3m",
         "impact_summary": (
-            "反映香港银行间中期资金成本与企业融资利率水平。与短端美债的利差决定港元套息流向"
-            "及外资配置亚太半导体与大中华区科技资产的资金成本。"
+            "香港银行同业 3 个月拆借利率基准，决定企业票据与贸易融资成本，"
+            "并与美元利率利差共同牵动跨境资金流。"
         ),
-        "fallback_history": [
-            {"date": "2025-10-15", "value": 3.91},
-            {"date": "2025-10-31", "value": 3.87},
-            {"date": "2025-11-14", "value": 3.83},
-            {"date": "2025-11-28", "value": 3.85},
-            {"date": "2025-12-12", "value": 3.79},
-            {"date": "2025-12-29", "value": 3.88},
-            {"date": "2026-01-09", "value": 3.72},
-            {"date": "2026-01-23", "value": 3.66},
-            {"date": "2026-02-06", "value": 3.60},
-            {"date": "2026-02-20", "value": 3.62},
-            {"date": "2026-03-06", "value": 3.57},
-            {"date": "2026-03-20", "value": 3.55},
-        ],
     },
     {
         "id": "cn_cpi",
@@ -412,27 +174,13 @@ _INDICATOR_SPECS: list[dict[str, Any]] = [
         "region": "CN",
         "category": "通胀",
         "unit": "%",
-        "source_name": "国家统计局 / AKShare",
-        "source_url": "https://data.stats.gov.cn/",
+        "source_name": "国家统计局 (AKShare)",
+        "source_url": "https://www.stats.gov.cn/",
         "ak_kind": "cn_cpi",
         "impact_summary": (
             "反映中国内需修复与消费物价弹性。CPI 温和回升提振消费电子及大中华区终端需求预期，"
             "偏弱则强化稳增长与逆周期政策发力预期。"
         ),
-        "fallback_history": [
-            {"date": "2025-03-01", "value": -0.1},
-            {"date": "2025-04-01", "value": -0.1},
-            {"date": "2025-05-01", "value": -0.1},
-            {"date": "2025-06-01", "value": 0.1},
-            {"date": "2025-07-01", "value": 0.0},
-            {"date": "2025-08-01", "value": 0.2},
-            {"date": "2025-09-01", "value": 0.2},
-            {"date": "2025-10-01", "value": 0.3},
-            {"date": "2025-11-01", "value": 0.3},
-            {"date": "2025-12-01", "value": 0.4},
-            {"date": "2026-01-01", "value": 0.5},
-            {"date": "2026-02-01", "value": 0.4},
-        ],
     },
     {
         "id": "cn_lpr_1y",
@@ -440,25 +188,13 @@ _INDICATOR_SPECS: list[dict[str, Any]] = [
         "region": "CN",
         "category": "利率",
         "unit": "%",
-        "source_name": "中国人民银行 / 全国银行间同业拆借中心",
+        "source_name": "中国人民银行 / 全国银行间同业拆借中心 (AKShare)",
         "source_url": "https://www.pbc.gov.cn/",
         "ak_kind": "cn_lpr_1y",
         "impact_summary": (
             "中国企业中短期贷款定价基准。1Y LPR 下调降低实体融资成本，"
             "有利于制造业与半导体设备供应链资本开支预期改善。"
         ),
-        "fallback_history": [
-            {"date": "2024-06-20", "value": 3.45},
-            {"date": "2024-07-22", "value": 3.35},
-            {"date": "2024-10-21", "value": 3.10},
-            {"date": "2025-01-20", "value": 3.10},
-            {"date": "2025-05-20", "value": 3.00},
-            {"date": "2025-08-20", "value": 3.00},
-            {"date": "2025-11-20", "value": 3.00},
-            {"date": "2026-01-20", "value": 3.00},
-            {"date": "2026-02-20", "value": 3.00},
-            {"date": "2026-03-20", "value": 3.00},
-        ],
     },
     {
         "id": "cn_lpr_5y",
@@ -466,25 +202,13 @@ _INDICATOR_SPECS: list[dict[str, Any]] = [
         "region": "CN",
         "category": "利率",
         "unit": "%",
-        "source_name": "中国人民银行 / 全国银行间同业拆借中心",
+        "source_name": "中国人民银行 / 全国银行间同业拆借中心 (AKShare)",
         "source_url": "https://www.pbc.gov.cn/",
         "ak_kind": "cn_lpr_5y",
         "impact_summary": (
             "中国中长期贷款与居民房贷基准利率。下调有助于缓释居民偿债负担、"
             "提振大中华区消费电子与上游晶圆代工及存储芯片需求景气。"
         ),
-        "fallback_history": [
-            {"date": "2024-02-20", "value": 3.95},
-            {"date": "2024-07-22", "value": 3.85},
-            {"date": "2024-10-21", "value": 3.60},
-            {"date": "2025-01-20", "value": 3.60},
-            {"date": "2025-05-20", "value": 3.50},
-            {"date": "2025-08-20", "value": 3.50},
-            {"date": "2025-11-20", "value": 3.50},
-            {"date": "2026-01-20", "value": 3.50},
-            {"date": "2026-02-20", "value": 3.50},
-            {"date": "2026-03-20", "value": 3.50},
-        ],
     },
 ]
 
@@ -537,7 +261,6 @@ def _normalize_date(raw: Any) -> str | None:
     text = str(raw).strip()
     if not text:
         return None
-    # 处理如 "2026年02月份" / "2026/02/01" / "2026-02-01" / "2026-02"
     cleaned = (
         text.replace("/", "-")
         .replace("年", "-")
@@ -558,14 +281,19 @@ def _normalize_date(raw: Any) -> str | None:
     return None
 
 
+def _prev_calendar_month(yr: int, mo: int) -> tuple[int, int]:
+    return (yr - 1, 12) if mo == 1 else (yr, mo - 1)
+
+
 def transform_fred_series(
     points: list[dict[str, Any]], units: str = "lin"
 ) -> list[dict[str, Any]]:
-    """对按日期升序的 FRED 原始观测序列执行单位变换（纯函数，便于测试）。
+    """对按日期升序的 FRED 原始观测序列执行严格日历对齐的单位变换（纯函数）。
 
     - lin: 保持原值
-    - chg: 相邻观测值差值（适用于 PAYEMS → 月度非农新增就业）
-    - pc1: 同比增长率 %（适用于 CPIAUCSL → CPI 同比；优先匹配同月前一年，否则回退至 12 期前）
+    - chg: 严格匹配相邻自然月 (yr, mo-1) 的差值（缺月时跳过，绝不把多月差值伪装成单月变动）
+    - pc1: 严格匹配同月前一年 (yr-1, mo) 的同比增长率 %（前一年同月缺失如停摆空窗期时跳过，
+           绝不退回 idx-12 导致错月计算）
     """
     dedup: dict[str, float] = {}
     for p in points:
@@ -579,24 +307,22 @@ def transform_fred_series(
     if mode == "lin":
         return [{"date": d, "value": round(v, 4)} for d, v in ordered]
 
+    by_ym: dict[tuple[int, int], float] = {
+        (int(d[:4]), int(d[5:7])): v for d, v in ordered
+    }
+
     if mode == "chg":
         out: list[dict[str, Any]] = []
-        for i in range(1, len(ordered)):
-            prev_val = ordered[i - 1][1]
-            curr_date, curr_val = ordered[i]
-            out.append({"date": curr_date, "value": round(curr_val - prev_val, 3)})
+        for d, v in ordered:
+            prev_val = by_ym.get(_prev_calendar_month(int(d[:4]), int(d[5:7])))
+            if prev_val is not None:
+                out.append({"date": d, "value": round(v - prev_val, 3)})
         return out
 
     if mode == "pc1":
-        by_ym: dict[tuple[int, int], float] = {}
-        for d, v in ordered:
-            by_ym[(int(d[:4]), int(d[5:7]))] = v
         out_pc1: list[dict[str, Any]] = []
-        for idx, (d, v) in enumerate(ordered):
-            yr, mo = int(d[:4]), int(d[5:7])
-            prev = by_ym.get((yr - 1, mo))
-            if prev is None and idx >= 12:
-                prev = ordered[idx - 12][1]
+        for d, v in ordered:
+            prev = by_ym.get((int(d[:4]) - 1, int(d[5:7])))
             if prev is not None and prev != 0:
                 pct = (v / prev - 1.0) * 100.0
                 out_pc1.append({"date": d, "value": round(pct, 2)})
@@ -623,23 +349,80 @@ def parse_fred_observations(
     return transform_fred_series(raw_points, units=apply_units)
 
 
-def parse_hkma_hibor(payload: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
-    """解析香港金管局 HKMA Open API 银行同业流动资金 JSON（纯函数，防御性兼容多字段别名）。
+def parse_fred_csv(csv_text: str, *, apply_units: str = "lin") -> list[dict[str, Any]]:
+    """解析 FRED 官方公开 CSV（fredgraph.csv，免 Key，自动跳过缺失空值并按需换算口径）。"""
+    if not csv_text or not csv_text.strip():
+        return []
+    reader = csv.reader(io.StringIO(csv_text))
+    raw_points: list[dict[str, Any]] = []
+    for idx, row in enumerate(reader):
+        if len(row) < 2:
+            continue
+        if idx == 0 and not row[0][:4].isdigit():
+            continue
+        d = _normalize_date(row[0])
+        v = _to_float(row[1])
+        if d is not None and v is not None:
+            raw_points.append({"date": d, "value": v})
+    return transform_fred_series(raw_points, units=apply_units)
 
-    返回 ``{"hk_hibor_1m": [...], "hk_hibor_3m": [...], "hk_hibor_overnight": [...]}``，
-    每条序列按日期升序排列。
-    """
+
+def derive_fomc_timeline(
+    dfedtaru_points: list[dict[str, Any]],
+    *,
+    since: str = "2022-01-01",
+) -> list[dict[str, Any]]:
+    """直接从真实 FRED DFEDTARU 序列派生 FOMC 加息/降息时间轴（不手写虚构日期与利率）。"""
+    ordered = sorted(
+        (
+            (d, v)
+            for p in dfedtaru_points
+            if (d := _normalize_date(p.get("date"))) is not None
+            and (v := _to_float(p.get("value"))) is not None
+        ),
+        key=lambda kv: kv[0],
+    )
+    if len(ordered) < 2:
+        return []
+
+    steps: list[dict[str, Any]] = []
+    prev_val = ordered[0][1]
+    for d, v in ordered[1:]:
+        diff = round(v - prev_val, 4)
+        if abs(diff) >= 0.005 and d >= since:
+            bps = int(round(diff * 100))
+            action = "hike" if bps > 0 else "cut"
+            verb = "加息" if bps > 0 else "降息"
+            steps.append(
+                {
+                    "date": d,
+                    "action": action,
+                    "bps": bps,
+                    "rate_after": round(v, 2),
+                    "summary": (
+                        f"FRED DFEDTARU 联邦基金利率目标上限{verb} {abs(bps)}bp "
+                        f"至 {v:.2f}%（前值 {prev_val:.2f}%）"
+                    ),
+                }
+            )
+        prev_val = v
+    return steps
+
+
+def parse_hkma_hibor(payload: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """解析香港金管局 HKMA Open API 银行同业流动资金 JSON（纯函数，防御性兼容多字段别名）。"""
     result = payload.get("result") if isinstance(payload, dict) else None
     records = result.get("records") if isinstance(result, dict) else None
     if not isinstance(records, list):
         return {"hk_hibor_1m": [], "hk_hibor_3m": [], "hk_hibor_overnight": []}
 
     field_aliases: dict[str, tuple[str, ...]] = {
-        "hk_hibor_1m": ("hibor_fixing_1m", "ir_1m_hibor", "hibor_1m"),
-        "hk_hibor_3m": ("hibor_fixing_3m", "ir_3m_hibor", "hibor_3m"),
+        "hk_hibor_1m": ("hibor_fixing_1m", "ir_1m_hibor", "ir_1m", "hibor_1m"),
+        "hk_hibor_3m": ("hibor_fixing_3m", "ir_3m_hibor", "ir_3m", "hibor_3m"),
         "hk_hibor_overnight": (
             "hibor_overnight",
             "ir_overnight_hibor",
+            "ir_overnight",
             "hibor_fixing_on",
         ),
     }
@@ -648,7 +431,9 @@ def parse_hkma_hibor(payload: dict[str, Any]) -> dict[str, list[dict[str, Any]]]
     for rec in records:
         if not isinstance(rec, dict):
             continue
-        d = _normalize_date(rec.get("end_of_date") or rec.get("date"))
+        d = _normalize_date(
+            rec.get("end_of_date") or rec.get("end_of_day") or rec.get("date")
+        )
         if d is None:
             continue
         for key, aliases in field_aliases.items():
@@ -671,26 +456,40 @@ async def fetch_fred_series(
     *,
     units: str = "lin",
     limit: int = 24,
-    timeout: float = 8.0,
+    timeout: float = 10.0,
 ) -> list[dict[str, Any]]:
-    """通过美联储 FRED API 拉取宏观序列；未配置 FRED_API_KEY 或网络异常时返回空列表。"""
-    api_key = os.environ.get("FRED_API_KEY", "").strip()
-    if not api_key or not series_id:
+    """拉取美联储 FRED 官方序列：有 FRED_API_KEY 时走 JSON API，否则走官方公开 CSV（免 Key）。"""
+    sid = (series_id or "").strip().upper()
+    if not sid:
         return []
-    params = {
-        "series_id": series_id,
-        "api_key": api_key,
-        "file_type": "json",
-        "sort_order": "desc",
-        "limit": limit,
-        "units": units,
-    }
+
+    api_key = os.environ.get("FRED_API_KEY", "").strip()
+    if api_key:
+        params: dict[str, str | int] = {
+            "series_id": sid,
+            "api_key": api_key,
+            "file_type": "json",
+            "sort_order": "desc",
+            "limit": 2000 if sid == "DFEDTARU" else max(limit, 36),
+            "units": units,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.get(FRED_OBSERVATIONS_URL, params=params)
+            if resp.status_code == 200:
+                pts = parse_fred_observations(resp.json(), apply_units="lin")
+                if pts:
+                    return pts
+        except Exception:
+            pass
+
+    # 官方公开 CSV 端点（圣路易斯联储直供，免 API Key）
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(FRED_OBSERVATIONS_URL, params=params)
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            resp = await client.get(FRED_PUBLIC_CSV_URL, params={"id": sid})
         if resp.status_code != 200:
             return []
-        return parse_fred_observations(resp.json(), apply_units="lin")
+        return parse_fred_csv(resp.text, apply_units=units)
     except Exception:
         return []
 
@@ -714,19 +513,41 @@ async def fetch_yahoo_yield_series(
         # 防御性处理 Yahoo 偶发 10x 报价（如 42.5 代表 4.25%）
         normalized = v / 10.0 if v > 25.0 else v
         points.append({"date": d, "value": round(normalized, 3)})
-    return points[-30:]
+    return points[-HISTORY_TAIL_POINTS:]
 
 
 async def fetch_hkma_hibor(timeout: float = 8.0) -> dict[str, list[dict[str, Any]]]:
-    """实时拉取香港金管局 HKMA Open API 的 HIBOR 序列（免费免 Key）。"""
-    try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            resp = await client.get(HKMA_HIBOR_URL)
-        if resp.status_code != 200:
-            return {}
-        return parse_hkma_hibor(resp.json())
-    except Exception:
-        return {}
+    """实时拉取香港金管局 HKMA Open API 的 1M / 3M HIBOR 序列（免费免 Key）。
+
+    同时请求每日流动资金统计（含最新日频 1M HIBOR）与银行同业拆息定盘（含 1M/3M 全期限），
+    按日期合并，任一接口失败不影响另一接口返回。
+    """
+    merged: dict[str, dict[str, float]] = {
+        "hk_hibor_1m": {},
+        "hk_hibor_3m": {},
+        "hk_hibor_overnight": {},
+    }
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        resps = await asyncio.gather(
+            client.get(HKMA_HIBOR_FIXING_URL),
+            client.get(HKMA_HIBOR_URL),
+            return_exceptions=True,
+        )
+    for resp in resps:
+        if not isinstance(resp, httpx.Response) or resp.status_code != 200:
+            continue
+        try:
+            parsed = parse_hkma_hibor(resp.json())
+        except Exception:
+            continue
+        for key, pts in parsed.items():
+            for pt in pts:
+                merged[key][pt["date"]] = pt["value"]
+    return {
+        key: [{"date": d, "value": v} for d, v in sorted(series.items())]
+        for key, series in merged.items()
+        if series
+    }
 
 
 def _extract_dataframe_series(
@@ -758,7 +579,7 @@ def _extract_dataframe_series(
 async def fetch_cn_macro_akshare(
     timeout: float = 8.0,
 ) -> dict[str, list[dict[str, Any]]]:
-    """可选通过 ak_isolated.ak_call 拉取中国 CPI 与 LPR；超时或异常时返回空字典以触发基准兜底。"""
+    """可选通过 ak_isolated.ak_call 拉取中国 CPI 与 LPR；超时或异常时返回空字典（不伪造兜底值）。"""
     out: dict[str, list[dict[str, Any]]] = {}
     try:
         cpi_df = await ak_call("macro_china_cpi_yearly", timeout=timeout)
@@ -972,7 +793,6 @@ def match_indicator_holdings(
         for h in pf.holdings:
             rule = rules.get(h.sector)
             if rule is None:
-                # 对于自定义组合中未登记 sector 的持仓，保留默认低敏感度映射，不遗漏真实持仓
                 if rules and h.sector:
                     continue
                 sensitivity, note = "低", default_note
@@ -1109,32 +929,36 @@ def build_macro_calendar(
 
 
 # ───────────────────────── 指标构建与总览聚合 ─────────────────────────
-def _ensure_min_history(
-    live_history: list[dict[str, Any]],
-    fallback_history: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """确保返回的序列按日期升序且至少包含 MIN_HISTORY_POINTS 个点以便图表展示。"""
-    if len(live_history) >= MIN_HISTORY_POINTS:
-        return live_history[-30:]
-    if not live_history:
-        return [dict(p) for p in fallback_history]
-    earliest_live = live_history[0]["date"]
-    prefix = [dict(p) for p in fallback_history if p["date"] < earliest_live]
-    merged = [*prefix, *live_history]
-    return merged[-30:]
-
-
 def _build_indicator(
     spec: dict[str, Any],
     live_history: list[dict[str, Any]] | None,
     portfolios: list[Portfolio],
 ) -> dict[str, Any]:
-    is_live = bool(live_history)
-    history = (
-        _ensure_min_history(live_history, spec["fallback_history"])
-        if is_live and live_history is not None
-        else [dict(p) for p in spec["fallback_history"]]
-    )
+    """根据真实数据源序列构建指标；拉取失败时诚实标记 unavailable，不填虚假数值。"""
+    holdings = match_indicator_holdings(spec["id"], portfolios)
+    if not live_history:
+        return {
+            "id": spec["id"],
+            "name": spec["name"],
+            "region": spec["region"],
+            "category": spec["category"],
+            "available": False,
+            "status": "unavailable",
+            "value": None,
+            "previous": None,
+            "change": None,
+            "unit": spec["unit"],
+            "as_of": None,
+            "live": False,
+            "error": "数据源暂不可用",
+            "source_name": spec["source_name"],
+            "source_url": spec["source_url"],
+            "history": [],
+            "impact_summary": spec["impact_summary"],
+            "affected_holdings": holdings,
+        }
+
+    history = [dict(p) for p in live_history[-HISTORY_TAIL_POINTS:]]
     latest = history[-1]
     prev_point = history[-2] if len(history) >= 2 else None
     value = round(float(latest["value"]), 4)
@@ -1146,24 +970,34 @@ def _build_indicator(
         "name": spec["name"],
         "region": spec["region"],
         "category": spec["category"],
+        "available": True,
+        "status": "live",
         "value": value,
         "previous": previous,
         "change": change,
         "unit": spec["unit"],
         "as_of": str(latest["date"]),
-        "live": is_live,
+        "live": True,
+        "error": None,
         "source_name": spec["source_name"],
         "source_url": spec["source_url"],
         "history": history,
         "impact_summary": spec["impact_summary"],
-        "affected_holdings": match_indicator_holdings(spec["id"], portfolios),
+        "affected_holdings": holdings,
     }
 
 
-def _compute_yield_spread(indicators: list[dict[str, Any]]) -> dict[str, Any]:
+def _compute_yield_spread(
+    indicators: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """仅当 10Y 与 3M 收益率均有真实数据时计算利差，否则返回 None。"""
     by_id = {ind["id"]: ind for ind in indicators}
-    us_10y = float(by_id["us_10y"]["value"])
-    us_3m = float(by_id["us_3m"]["value"])
+    val_10y = (by_id.get("us_10y") or {}).get("value")
+    val_3m = (by_id.get("us_3m") or {}).get("value")
+    if val_10y is None or val_3m is None:
+        return None
+    us_10y = float(val_10y)
+    us_3m = float(val_3m)
     spread = round(us_10y - us_3m, 3)
     inverted = spread < 0
     return {
@@ -1178,7 +1012,7 @@ def _compute_yield_spread(indicators: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 async def _fetch_all_live_series() -> dict[str, list[dict[str, Any]]]:
-    """并发拉取所有外部宏观数据源，任意单源超时/失败自动隔离返回空。"""
+    """并发拉取所有外部真实宏观数据源，任意单源超时/失败自动隔离返回空。"""
     fred_specs = [s for s in _INDICATOR_SPECS if "fred_series" in s]
     yahoo_specs = [s for s in _INDICATOR_SPECS if "yahoo_symbol" in s]
 
@@ -1227,7 +1061,7 @@ async def _fetch_all_live_series() -> dict[str, list[dict[str, Any]]]:
 
 
 async def get_macro_overview(force_refresh: bool = False) -> dict[str, Any]:
-    """获取宏观监测完整概览（含 5 分钟内存 TTL 缓存与逐源容错降级）。"""
+    """获取宏观监测完整概览（含 5 分钟内存 TTL 缓存与诚实逐源容错降级）。"""
     global _overview_cache
     now_mono = time.monotonic()
     if (
@@ -1259,6 +1093,8 @@ async def get_macro_overview(force_refresh: bool = False) -> dict[str, Any]:
 
         calendar = build_macro_calendar()
         live_count = sum(1 for ind in indicators if ind["live"])
+        rate_timeline = derive_fomc_timeline(live_map.get("us_rate") or [])
+
         overview: dict[str, Any] = {
             "updated_at": datetime.now(SHANGHAI).isoformat(timespec="seconds"),
             "live_count": live_count,
@@ -1267,7 +1103,7 @@ async def get_macro_overview(force_refresh: bool = False) -> dict[str, Any]:
             "indicators": indicators,
             "upcoming_releases": calendar["upcoming_releases"],
             "recent_releases": calendar["recent_releases"],
-            "rate_timeline": [dict(step) for step in FOMC_RATE_TIMELINE],
+            "rate_timeline": rate_timeline,
         }
         _overview_cache = (time.monotonic(), overview)
         return overview

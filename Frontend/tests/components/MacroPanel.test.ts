@@ -31,21 +31,23 @@ const SAMPLE_OVERVIEW: MacroOverviewResponse = {
       name: '美国 CPI 同比',
       region: 'US',
       category: '通胀',
-      value: 2.5,
-      previous: 2.6,
-      change: -0.1,
+      available: true,
+      status: 'live',
+      value: 3.73,
+      previous: 3.72,
+      change: 0.01,
       unit: '%',
-      as_of: '2026-02-01',
-      live: false,
+      as_of: '2026-11-01',
+      live: true,
       source_name: 'U.S. Bureau of Labor Statistics (FRED CPIAUCSL)',
       source_url: 'https://fred.stlouisfed.org/series/CPIAUCSL',
       history: [
-        { date: '2025-09-01', value: 3.0 },
-        { date: '2025-10-01', value: 2.8 },
-        { date: '2025-11-01', value: 2.7 },
-        { date: '2025-12-01', value: 2.7 },
-        { date: '2026-01-01', value: 2.6 },
-        { date: '2026-02-01', value: 2.5 },
+        { date: '2026-05-01', value: 3.4 },
+        { date: '2026-06-01', value: 3.5 },
+        { date: '2026-07-01', value: 3.6 },
+        { date: '2026-08-01', value: 3.65 },
+        { date: '2026-09-01', value: 3.72 },
+        { date: '2026-11-01', value: 3.73 },
       ],
       impact_summary: '直接牵动美联储利率路径与长端美债收益率。',
       affected_holdings: [
@@ -72,6 +74,8 @@ const SAMPLE_OVERVIEW: MacroOverviewResponse = {
       name: '香港 1M HIBOR',
       region: 'HK',
       category: '流动性',
+      available: true,
+      status: 'live',
       value: 3.44,
       previous: 3.46,
       change: -0.02,
@@ -105,22 +109,18 @@ const SAMPLE_OVERVIEW: MacroOverviewResponse = {
       name: '中国 1 年期 LPR',
       region: 'CN',
       category: '利率',
-      value: 3.0,
-      previous: 3.0,
-      change: 0.0,
+      available: false,
+      status: 'unavailable',
+      value: null,
+      previous: null,
+      change: null,
       unit: '%',
-      as_of: '2026-03-20',
+      as_of: null,
       live: false,
+      error: '数据源暂不可用',
       source_name: '中国人民银行',
       source_url: 'https://www.pbc.gov.cn/',
-      history: [
-        { date: '2025-05-20', value: 3.0 },
-        { date: '2025-08-20', value: 3.0 },
-        { date: '2025-11-20', value: 3.0 },
-        { date: '2026-01-20', value: 3.0 },
-        { date: '2026-02-20', value: 3.0 },
-        { date: '2026-03-20', value: 3.0 },
-      ],
+      history: [],
       impact_summary: '中国企业中短期贷款定价基准。',
       affected_holdings: [
         {
@@ -138,6 +138,8 @@ const SAMPLE_OVERVIEW: MacroOverviewResponse = {
       name: '美国 10 年期国债收益率',
       region: 'US',
       category: '利率',
+      available: true,
+      status: 'live',
       value: 4.10,
       previous: 4.15,
       change: -0.05,
@@ -261,15 +263,16 @@ describe('MacroPanel', () => {
 
     expect(apiFetchMock).toHaveBeenCalledWith('http://localhost:8000/api/v1/macro/overview');
 
-    // 4 张指标卡片全部渲染，且带实时 / 基准标签与迷你 sparkline
+    // 4 张指标卡片全部渲染，实时卡片带 sparkline，不可用卡片诚实标「暂无数据」（无虚假「基准」值）
     const cards = wrapper.findAll('.indicator-card');
     expect(cards).toHaveLength(4);
     expect(wrapper.text()).toContain('美国 CPI 同比');
     expect(wrapper.text()).toContain('香港 1M HIBOR');
     expect(wrapper.text()).toContain('中国 1 年期 LPR');
     expect(wrapper.text()).toContain('实时');
-    expect(wrapper.text()).toContain('基准');
-    expect(wrapper.findAll('.sparkline path')).toHaveLength(4);
+    expect(wrapper.text()).toContain('暂无数据');
+    expect(wrapper.text()).not.toContain('基准');
+    expect(wrapper.findAll('.sparkline path')).toHaveLength(3);
 
     // 收益率利差徽章
     const spread = wrapper.get('[data-testid="yield-spread"]');
@@ -305,6 +308,7 @@ describe('MacroPanel', () => {
     await cnTab.trigger('click');
     expect(wrapper.findAll('.indicator-card')).toHaveLength(1);
     expect(wrapper.get('[data-testid="indicator-detail"]').text()).toContain('中国 1 年期 LPR');
+    expect(wrapper.get('[data-testid="chart-unavailable"]').text()).toContain('不会展示虚构兜底数据');
     expect(wrapper.get('[data-testid="indicator-detail"]').text()).toContain('ASML');
   });
 

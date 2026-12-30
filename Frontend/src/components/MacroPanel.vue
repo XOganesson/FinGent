@@ -21,12 +21,15 @@ export interface MacroIndicator {
   name: string;
   region: MacroRegion;
   category: string;
-  value: number;
+  available: boolean;
+  status: 'live' | 'unavailable';
+  value: number | null;
   previous: number | null;
   change: number | null;
   unit: string;
-  as_of: string;
+  as_of: string | null;
   live: boolean;
+  error?: string | null;
   source_name: string;
   source_url: string;
   history: HistoryPoint[];
@@ -79,7 +82,7 @@ export interface MacroOverviewResponse {
   updated_at: string;
   live_count: number;
   total_count: number;
-  yield_spread_10y_3m: YieldSpread;
+  yield_spread_10y_3m: YieldSpread | null;
   indicators: MacroIndicator[];
   upcoming_releases: MacroRelease[];
   recent_releases: MacroRelease[];
@@ -200,7 +203,8 @@ function formatNumber(val: number, unit: string): string {
   return val.toFixed(2);
 }
 
-function formatValue(val: number, unit: string): string {
+function formatValue(val: number | null, unit: string): string {
+  if (val === null) return '—';
   const num = formatNumber(val, unit);
   return unit === '千人' ? `${num} ${tx('千人')}` : `${num}${unit}`;
 }
@@ -385,7 +389,7 @@ const activePoint = computed<ChartPoint | null>(() => {
 
       <template v-if="overview">
         <!-- b) 下一关键宏观事件倒计时条 -->
-        <section v-if="countdownReleases.length" class="section" aria-label="宏观发布倒计时">
+        <section v-if="countdownReleases.length" class="section" :aria-label="tx('宏观发布倒计时')">
           <div class="flex section-head">
             <h3>{{ hasUpcomingReleases ? tx('关键宏观发布倒计时') : tx('近期宏观公布记录') }}</h3>
             <span class="small mute">{{ tx('CPI · 非农就业 · FOMC 议息窗口') }}</span>
@@ -415,7 +419,7 @@ const activePoint = computed<ChartPoint | null>(() => {
         </section>
 
         <!-- c) 核心宏观指标卡片网格 -->
-        <section class="section" aria-label="核心宏观指标">
+        <section class="section" :aria-label="tx('核心宏观指标')">
           <div class="flex section-head">
             <h3>{{ tx('核心宏观指标') }}</h3>
             <span class="small mute">{{ tx('点击任意指标查看历史走势与组合持仓传导') }}</span>
@@ -435,7 +439,7 @@ const activePoint = computed<ChartPoint | null>(() => {
                 <span class="tag">{{ REGION_TAG[ind.region] }} · {{ ind.category }}</span>
                 <span class="source-pill push" :class="{ live: ind.live }">
                   <i class="dot" :class="ind.live ? 'on' : 'off'" />
-                  {{ ind.live ? tx('实时') : tx('基准') }}
+                  {{ ind.live ? tx('实时') : tx('暂无数据') }}
                 </span>
               </div>
 
@@ -443,10 +447,11 @@ const activePoint = computed<ChartPoint | null>(() => {
 
               <div class="flex card-metrics">
                 <span class="num card-value">{{ formatValue(ind.value, ind.unit) }}</span>
-                <span class="small mute push">{{ formatDelta(ind.change, ind.unit) }}</span>
+                <span class="small mute push">{{ ind.available ? formatDelta(ind.change, ind.unit) : tx('数据源暂不可用') }}</span>
               </div>
 
               <svg
+                v-if="ind.history.length"
                 class="sparkline"
                 viewBox="0 0 112 24"
                 preserveAspectRatio="none"
@@ -454,9 +459,10 @@ const activePoint = computed<ChartPoint | null>(() => {
               >
                 <path :d="sparklinePath(ind.history)" />
               </svg>
+              <div v-else class="sparkline-empty small mute">{{ tx('等待数据源恢复') }}</div>
 
               <div class="flex card-foot small mute">
-                <span>{{ ind.as_of }}</span>
+                <span>{{ ind.as_of ?? tx('暂无更新日期') }}</span>
                 <span class="push">{{ tx('{0} 只关联标的', ind.affected_holdings.length) }}</span>
               </div>
             </button>
@@ -464,14 +470,14 @@ const activePoint = computed<ChartPoint | null>(() => {
         </section>
 
         <!-- d) 选中指标详情：交互式 SVG 趋势图 + 受影响组合持仓表 -->
-        <section v-if="selectedIndicator && detailChart" class="section detail-box" data-testid="indicator-detail">
+        <section v-if="selectedIndicator" class="section detail-box" data-testid="indicator-detail">
           <div class="flex detail-head">
             <div>
               <div class="flex detail-tags">
                 <span class="tag">{{ REGION_TAG[selectedIndicator.region] }} · {{ selectedIndicator.category }}</span>
                 <span class="source-pill" :class="{ live: selectedIndicator.live }">
                   <i class="dot" :class="selectedIndicator.live ? 'on' : 'off'" />
-                  {{ selectedIndicator.live ? tx('实时') : tx('基准') }}
+                  {{ selectedIndicator.live ? tx('实时') : tx('暂无数据') }}
                 </span>
                 <a
                   v-if="selectedIndicator.source_url"
@@ -487,14 +493,16 @@ const activePoint = computed<ChartPoint | null>(() => {
             </div>
             <div class="detail-latest push">
               <span class="num detail-big">{{ formatValue(selectedIndicator.value, selectedIndicator.unit) }}</span>
-              <span class="small mute">
+              <span v-if="selectedIndicator.available" class="small mute">
                 {{ tx('较前值') }} {{ formatDelta(selectedIndicator.change, selectedIndicator.unit) }} · {{ selectedIndicator.as_of }}
               </span>
+              <span v-else class="small mute">{{ tx('数据源暂不可用，不展示估计值') }}</span>
             </div>
           </div>
 
           <p class="impact-note">{{ selectedIndicator.impact_summary }}</p>
 
+          <template v-if="detailChart">
           <!-- 图表统计摘要 + 悬停读数 -->
           <div class="flex chart-meta small">
             <span class="mute">
@@ -557,6 +565,10 @@ const activePoint = computed<ChartPoint | null>(() => {
               </text>
             </svg>
           </figure>
+          </template>
+          <p v-else class="small mute empty-chart" data-testid="chart-unavailable">
+            {{ tx('当前外部数据源暂不可用，无法绘制历史走势；系统不会展示虚构兜底数据，请稍后点击刷新重试。') }}
+          </p>
 
           <!-- 受影响组合持仓表 -->
           <div class="holdings-block">
@@ -612,7 +624,7 @@ const activePoint = computed<ChartPoint | null>(() => {
         <section v-if="overview.rate_timeline.length" class="section" data-testid="fomc-timeline">
           <div class="flex section-head">
             <h3>{{ tx('美联储 FOMC 利率周期时间轴') }}</h3>
-            <span class="small mute">{{ tx('2022–2026 加息、维持与降息关键决议') }}</span>
+            <span class="small mute">{{ tx('基于 FRED DFEDTARU 真实观测自动生成的利率变动节点') }}</span>
           </div>
           <ol class="timeline-track">
             <li v-for="step in overview.rate_timeline" :key="step.date" class="timeline-step">
